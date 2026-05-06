@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gesture Recognizer</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <style>
+        body {
+            margin: 0;
+            padding: 20px;
+            font-family: Arial, sans-serif;
+            background: #1a1a1a;
+            color: white;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+        #videoElement {
+            transform: scaleX(-1);
+            display: none;
+        }
+        #canvasOutput {
+            border: 2px solid #333;
+            border-radius: 8px;
+        }
+        #status {
+            margin-top: 10px;
+            font-size: 18px;
+            font-weight: bold;
+        }
+    </style>
+</head>
+<body>
+    <h1>Gesture Recognizer</h1>
+    <video id="videoElement" autoplay></video>
+    <canvas id="canvasOutput"></canvas>
+    <div id="status">Initializing...</div>
+
+    <script type="module">
+        // === Configuration ===
+        const CAM_WIDTH = 640;
+        const CAM_HEIGHT = 480;
+        const MIN_DET_CONF = 0.7;
+        const OK_PINCH_THRESH = 35;   // thumb-index tip distance for OK/Pinch
+        const FINGER_JOIN_THRESH = 40;  // generic proximity threshold
+
+        const videoElement = document.getElementById('videoElement');
+        const canvasElement = document.getElementById('canvasOutput');
+        const canvasCtx = canvasElement.getContext('2d');
+        const statusDiv = document.getElementById('status');
+
+        // Set canvas size
+        canvasElement.width = CAM_WIDTH;
+        canvasElement.height = CAM_HEIGHT;
+
+        // Helper functions
+        function _toPx(point, w, h) {
+            return [Math.floor(point.x * w), Math.floor(point.y * h)];
+        }
+
+        function _dist(a, b, w, h) {
+            const [ax, ay] = _toPx(a, w, h);
+            const [bx, by] = _toPx(b, w, h);
+            return Math.hypot(bx - ax, by - ay);
+        }
+
+        function fingersUp(lm) {
+            const tips = [4, 8, 12, 16, 20];
+            const state = [];
+            // Thumb: compare x coords vs previous joint
+            state.push(lm[tips[0]].x < lm[tips[0] - 1].x ? 1 : 0);
+            // Other fingers: tip y < pip y => finger up
+            for (let i = 1; i < tips.length; i++) {
+                const fid = tips[i];
+                state.push(lm[fid].y < lm[fid - 2].y ? 1 : 0);
+            }
+            return state; // [thumb, index, middle, ring, pinky]
+        }
+
+        function _angle(a, b, c, w, h) {
+            const [ax, ay] = _toPx(a, w, h);
+            const [bx, by] = _toPx(b, w, h);
+            const [cx, cy] = _toPx(c, w, h);
+            const v1 = [ax - bx, ay - by];
+            const v2 = [cx - bx, cy - by];
+            const norm1 = Math.hypot(v1[0], v1[1]);
+            const norm2 = Math.hypot(v2[0], v2[1]);
+            const denom = norm1 * norm2;
+            if (denom === 0) {
+                return 180.0;
+            }
+            const dot = v1[0] * v2[0] + v1[1] * v2[1];
+            const cosang = Math.max(-1.0, Math.min(1.0, dot / denom));
+            return Math.acos(cosang) * (180 / Math.PI);
+        }
+
+        function detectGesture(lm, w, h) {
+            const fu = fingersUp(lm);
+            const [thumb, index, middle, ring, pinky] = fu;
+
+            // Basic openness checks
+            const allOpen = fu.every(f => f === 1);
+            const onlyIndex = index === 1 && thumb === 0 && middle === 0 && ring === 0 && pinky === 0;
+            const onlyThumb = thumb === 1 && index === 0 && middle === 0 && ring === 0 && pinky === 0;
+            const onlyPinky = pinky === 1 && thumb === 0 && index === 0 && middle === 0 && ring === 0;
+
+            // Pixel thresholds
+            const okThresh = OK_PINCH_THRESH;
+            const joinThresh = FINGER_JOIN_THRESH;
+
+            // Landmark shortcuts
+            const L = lm;
+            const wrist = L[0];
+            const tipThumb = L[4];
+            const tipIndex = L[8];
+            const tipMiddle = L[12];
+            const tipRing = L[16];
+            const tipPinky = L[20];
+
+            // Distances for patterns
+            const dThumbIndex = _dist(tipThumb, tipIndex, w, h);
+            const dIndexMiddle = _dist(tipIndex, tipMiddle, w, h);
+
+            // Angles for L-shape (between wrist->thumb_tip and wrist->index_tip)
+            const angL = _angle(tipThumb, wrist, tipIndex, w, h);
+
+            // 1) Open Palm
+            if (allOpen) {
+                return "Open Palm";
+            }
+
+            // 2) Point (Index only)
+            if (onlyIndex) {
+                return "Point";
+            }
+
+            // 3) L-Shape (Thumb + Index up, others down, approx right angle)
+            if (thumb === 1 && index === 1 && middle === 0 && ring === 0 && pinky === 0) {
+                if (angL >= 50 && angL <= 120) {
+                    return "L-Shape";
+                }
+            }
+
+            // 4) OK Sign (thumb-index tips touching/close AND at least middle up)
+            if (dThumbIndex < okThresh && middle === 1) {
+                return "OK Sign";
+            }
+
+            // 5) Pinch (thumb-index pinch, others mostly down)
+            if (dThumbIndex < okThresh && middle === 0 && ring === 0 && pinky === 0) {
+                return "Pinch";
+            }
+
+            // 6) Two Fingers (index + middle up only)
+            if (index === 1 && middle === 1 && thumb === 0 && ring === 0 && pinky === 0) {
+                // Keep them apart to avoid confusing pinch/OK
+                if (dIndexMiddle > joinThresh) {
+                    return "Two Fingers";
+                }
+            }
+
+            // 7) Three Fingers (index + middle + ring up only)
+            if (index === 1 && middle === 1 && ring === 1 && thumb === 0 && pinky === 0) {
+                return "Three Fingers";
+            }
+
+            // 8) Thumb Out (thumb only)
+            if (onlyThumb) {
+                return "Thumb Out";
+            }
+
+            // 9) Pinky (pinky only)
+            if (onlyPinky) {
+                return "Pinky";
+            }
+
+            return "Unknown";
+        }
+
+        function onResults(results) {
+            // Clear canvas
+            canvasCtx.save();
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+            canvasCtx.drawImage(results.image, 0, 0, canvasElement.width, canvasElement.height);
+
+            let label = "No Hand";
+            
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const landmarks = results.multiHandLandmarks[0];
+                
+                // Draw hand landmarks
+                drawConnectors(canvasCtx, landmarks, HAND_CONNECTIONS, { color: '#00FF00', lineWidth: 2 });
+                drawLandmarks(canvasCtx, landmarks, { color: '#FF0000', lineWidth: 1, radius: 3 });
+                
+                // Detect gesture
+                const gesture = detectGesture(landmarks, CAM_WIDTH, CAM_HEIGHT);
+                label = gesture;
+            }
+
+            // Draw label overlay
+            canvasCtx.fillStyle = 'rgba(0, 0, 0, 0.8)';
+            canvasCtx.fillRect(10, 10, 250, 50);
+            canvasCtx.font = '24px Arial';
+            canvasCtx.fillStyle = label !== "Unknown" ? '#00FF00' : '#FFFF00';
+            canvasCtx.fillText(label, 20, 45);
+
+            statusDiv.textContent = `Gesture: ${label}`;
+        }
+
+        // Hand connections for drawing
+        const HAND_CONNECTIONS = [
+            [0, 1], [1, 2], [2, 3], [3, 4],           // Thumb
+            [0, 5], [5, 6], [6, 7], [7, 8],           // Index
+            [0, 9], [9, 10], [10, 11], [11, 12],      // Middle
+            [0, 13], [13, 14], [14, 15], [15, 16],    // Ring
+            [0, 17], [17, 18], [18, 19], [19, 20],    // Pinky
+            [5, 9], [9, 13], [13, 17]                  // Palm
+        ];
+
+        const hands = new Hands({
+            locateFile: (file) => {
+                return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+            }
+        });
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: MIN_DET_CONF,
+            minTrackingConfidence: 0.6
+        });
+
+        hands.onResults(onResults);
+
+        const camera = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({ image: videoElement });
+            },
+            width: CAM_WIDTH,
+            height: CAM_HEIGHT
+        });
+
+        camera.start();
+        statusDiv.textContent = "Camera started. Show your hand!";
+    </script>
+</body>
+</html>
