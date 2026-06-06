@@ -5,6 +5,7 @@ import joblib
 import json
 from datetime import datetime
 import os
+import sys
 import time
 from threading import Thread, Lock, Event
 from collections import deque, Counter
@@ -38,10 +39,30 @@ last_gesture_time = {}  # Track cooldown per gesture type
 os.makedirs(os.path.join(WORKSPACE_ROOT, "gesture_output"), exist_ok=True)
 os.makedirs(USER_DATA_DIR, exist_ok=True)
 
+def _exit_with_error(message):
+    print(f"ERROR: {message}", file=sys.stderr)
+    sys.exit(1)
+
 # Load model and label encoder
-model = joblib.load(MODEL_PATH)
-label_encoder = joblib.load(LABEL_ENCODER_PATH)
-scaler = joblib.load(os.path.join(WORKSPACE_ROOT, "models", "scaler.pkl"))
+required_files = {
+    "gesture model": MODEL_PATH,
+    "label encoder": LABEL_ENCODER_PATH,
+    "scaler": os.path.join(WORKSPACE_ROOT, "models", "scaler.pkl"),
+}
+missing_files = [name for name, path in required_files.items() if not os.path.exists(path)]
+if missing_files:
+    _exit_with_error(
+        "Missing model files: "
+        + ", ".join(missing_files)
+        + ". Click Start Gesture Recognition again to auto-train the model."
+    )
+
+try:
+    model = joblib.load(MODEL_PATH)
+    label_encoder = joblib.load(LABEL_ENCODER_PATH)
+    scaler = joblib.load(os.path.join(WORKSPACE_ROOT, "models", "scaler.pkl"))
+except Exception as exc:
+    _exit_with_error(f"Failed to load gesture model files: {exc}")
 
 # MediaPipe setup
 mp_hands = mp.solutions.hands
@@ -320,11 +341,16 @@ def process_frame(frame):
     return frame
 
 # Initialize camera
-cap = cv2.VideoCapture(0)
+cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+if not cap.isOpened():
+    cap = cv2.VideoCapture(0)
+if not cap.isOpened():
+    _exit_with_error("Could not open webcam. Check that no other app is using the camera.")
+
 cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
 
-print("System started. Press 'q' to quit.")
+print("Gesture recognition started. Camera is active. Press 'q' in the preview window to quit.")
 
 frame_count = 0
 while True:

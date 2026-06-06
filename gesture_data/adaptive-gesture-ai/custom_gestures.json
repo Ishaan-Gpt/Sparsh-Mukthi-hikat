@@ -1,1 +1,7 @@
-{}
+{
+    "left": {
+        "function": "ctrl+a",
+        "trained": true,
+        "default": false
+    }
+}
