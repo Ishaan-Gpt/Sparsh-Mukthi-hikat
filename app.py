@@ -21,12 +21,21 @@ app = Flask(__name__)
 # Global variables for voice processes
 voice_command_process = None
 voice_transcription_process = None
+prediction_process = None
 
 # Get the workspace root directory and script paths
 WORKSPACE_ROOT = os.path.abspath(os.path.dirname(__file__))
 SCRIPTS_DIR = os.path.join(WORKSPACE_ROOT, "gesture_data", "adaptive-gesture-ai")
 COLLECT_SCRIPT = os.path.join(SCRIPTS_DIR, "collect_gestures.py")
 PREDICT_SCRIPT = os.path.join(SCRIPTS_DIR, "predict_live.py")
+TRAIN_SCRIPT = os.path.join(SCRIPTS_DIR, "train_gesture_model.py")
+MODELS_DIR = os.path.join(WORKSPACE_ROOT, "models")
+REQUIRED_MODEL_FILES = [
+    "gesture_model.pkl",
+    "label_encoder.pkl",
+    "scaler.pkl",
+]
+PREDICT_LOG_FILE = os.path.join(WORKSPACE_ROOT, "gesture_output", "predict_live.log")
 GESTURES_FILE = os.path.join(SCRIPTS_DIR, "custom_gestures.json")
 MAPPINGS_FILE = os.path.join(SCRIPTS_DIR, "key_mappings.json")
 MOUSE_CONTROLLER_SCRIPT = os.path.join(WORKSPACE_ROOT, "Main-flow-gesture", "edu-hcare.py")
@@ -166,20 +175,111 @@ def start_training():
         logger.error(f"Error starting training: {str(e)}")
         return jsonify({"status": "error", "message": str(e)})
 
+def ensure_gesture_models():
+    """Build edge ML model files if they are missing."""
+    missing = [
+        filename for filename in REQUIRED_MODEL_FILES
+        if not os.path.exists(os.path.join(MODELS_DIR, filename))
+    ]
+    if not missing:
+        return True, None
+
+    logger.info(f"Missing gesture model files: {missing}. Training model...")
+    if not os.path.exists(TRAIN_SCRIPT):
+        return False, f"Training script not found at {TRAIN_SCRIPT}"
+
+    result = subprocess.run(
+        [sys.executable, TRAIN_SCRIPT],
+        cwd=WORKSPACE_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if result.returncode != 0:
+        error_output = (result.stderr or result.stdout or "Unknown training error").strip()
+        return False, f"Model training failed: {error_output[-1000:]}"
+
+    still_missing = [
+        filename for filename in REQUIRED_MODEL_FILES
+        if not os.path.exists(os.path.join(MODELS_DIR, filename))
+    ]
+    if still_missing:
+        return False, f"Training finished but files are still missing: {still_missing}"
+
+    logger.info("Gesture model files created successfully")
+    return True, None
+
+
+def _read_predict_log_tail(max_chars=1500):
+    if not os.path.exists(PREDICT_LOG_FILE):
+        return ""
+    try:
+        with open(PREDICT_LOG_FILE, "r", encoding="utf-8", errors="replace") as log_file:
+            return log_file.read()[-max_chars:].strip()
+    except Exception:
+        return ""
+
+
 @app.route('/start_prediction')
 def start_prediction():
+    global prediction_process
     try:
-        process = subprocess.Popen(
-            [sys.executable, PREDICT_SCRIPT],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=SCRIPTS_DIR
+        if prediction_process and prediction_process.poll() is None:
+            return jsonify({
+                "status": "success",
+                "message": "Gesture recognition is already running",
+                "pid": prediction_process.pid,
+            })
+
+        models_ready, model_error = ensure_gesture_models()
+        if not models_ready:
+            logger.error(model_error)
+            return jsonify({"status": "error", "message": model_error})
+
+        if not os.path.exists(PREDICT_SCRIPT):
+            return jsonify({
+                "status": "error",
+                "message": f"Prediction script not found at {PREDICT_SCRIPT}",
+            })
+
+        os.makedirs(os.path.dirname(PREDICT_LOG_FILE), exist_ok=True)
+        log_file = open(PREDICT_LOG_FILE, "a", encoding="utf-8")
+        log_file.write(f"\n--- Starting gesture recognition at {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n")
+        log_file.flush()
+
+        kwargs = {}
+        if os.name == "nt":
+            # OpenCV needs its own console window for the camera preview.
+            kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
+
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+
+        prediction_process = subprocess.Popen(
+            [sys.executable, "-u", PREDICT_SCRIPT],
+            cwd=SCRIPTS_DIR,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            env=env,
+            **kwargs,
         )
-        logger.info(f"Started prediction process with PID: {process.pid}")
+
+        time.sleep(2)
+        if prediction_process.poll() is not None:
+            log_file.close()
+            log_tail = _read_predict_log_tail()
+            error_message = "Gesture recognition process exited immediately."
+            if log_tail:
+                error_message = f"{error_message} {log_tail}"
+            logger.error(error_message)
+            prediction_process = None
+            return jsonify({"status": "error", "message": error_message})
+
+        logger.info(f"Started prediction process with PID: {prediction_process.pid}")
         return jsonify({
             "status": "success",
-            "message": "Prediction process started",
-            "pid": process.pid
+            "message": "Gesture recognition started. Camera window should open shortly.",
+            "pid": prediction_process.pid,
         })
     except Exception as e:
         logger.error(f"Error starting prediction: {str(e)}")
@@ -404,13 +504,16 @@ def stop_process():
                 logger.info(f"Successfully killed process {pid}")
             
             # Reset global variables if needed
-            global voice_command_process, voice_transcription_process
+            global voice_command_process, voice_transcription_process, prediction_process
             if process_type == 'voice_command' and voice_command_process and voice_command_process.pid == pid:
                 voice_command_process = None
                 logger.info("Reset voice_command_process to None")
             elif process_type == 'voice_transcription' and voice_transcription_process and voice_transcription_process.pid == pid:
                 voice_transcription_process = None
                 logger.info("Reset voice_transcription_process to None")
+            elif process_type == 'prediction' and prediction_process and prediction_process.pid == pid:
+                prediction_process = None
+                logger.info("Reset prediction_process to None")
             
             return jsonify({
                 "status": "success",
